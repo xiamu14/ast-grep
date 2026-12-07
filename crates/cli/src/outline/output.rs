@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::io::Write;
+use std::path::Path;
 
 use anyhow::Result;
 use ast_grep_outline::model::{OutlineEntry, OutlineItem, OutlineMember, SymbolType};
@@ -33,6 +34,100 @@ impl OutlineStyle {
       text: OutlineTextStyle::new(use_color, items),
     }
   }
+
+  fn with_view(&self, view: OutlineView) -> Self {
+    Self {
+      view,
+      text: self.text.clone(),
+    }
+  }
+}
+
+pub fn print_direct_file(
+  out: &mut impl Write,
+  path: &Path,
+  source: &str,
+  style: &OutlineStyle,
+) -> Result<()> {
+  let text_style = &style.text;
+  writeln!(out, "{}", text_style.file(path.display()))?;
+  let lines: Vec<&str> = source.lines().collect();
+  if lines.is_empty() {
+    writeln!(out, "nothing found")?;
+    out.flush()?;
+    return Ok(());
+  }
+  let width = lines.len().to_string().len();
+  for (idx, line) in lines.iter().enumerate() {
+    writeln!(
+      out,
+      "{}: {line}",
+      text_style.line_number(format_args!("{:>width$}", idx + 1))
+    )?;
+  }
+  out.flush()?;
+  Ok(())
+}
+
+fn fallback_views(initial: OutlineView) -> &'static [OutlineView] {
+  match initial {
+    OutlineView::Expanded => &[
+      OutlineView::Expanded,
+      OutlineView::Digest,
+      OutlineView::Signatures,
+      OutlineView::Names,
+    ],
+    OutlineView::Digest => &[
+      OutlineView::Digest,
+      OutlineView::Signatures,
+      OutlineView::Names,
+    ],
+    OutlineView::Signatures => &[OutlineView::Signatures, OutlineView::Names],
+    OutlineView::Names => &[OutlineView::Names],
+    OutlineView::Auto => unreachable!("outline view should be resolved"),
+  }
+}
+
+pub fn emit_text_with_budget(
+  mut out: impl Write,
+  files: &[OutlineFile],
+  style: &OutlineStyle,
+  max_lines: usize,
+) -> Result<()> {
+  if max_lines == 0 {
+    return Ok(());
+  }
+  if files.is_empty() {
+    writeln!(out, "nothing found")?;
+    out.flush()?;
+    return Ok(());
+  }
+  let mut last_rendered = String::new();
+  for &view in fallback_views(style.view) {
+    let candidate_style = style.with_view(view);
+    let mut buf = Vec::new();
+    print_text_to(&mut buf, files, &candidate_style)?;
+    let rendered = String::from_utf8(buf)?;
+    if rendered.lines().count() <= max_lines {
+      out.write_all(rendered.as_bytes())?;
+      out.flush()?;
+      return Ok(());
+    }
+    last_rendered = rendered;
+  }
+  let all_lines: Vec<&str> = last_rendered.lines().collect();
+  let kept = max_lines.saturating_sub(1);
+  for line in &all_lines[..kept] {
+    writeln!(out, "{line}")?;
+  }
+  let omitted = all_lines.len().saturating_sub(kept);
+  writeln!(
+    out,
+    "... truncated ({omitted} more lines across {} files; narrow path or use --type / --match)",
+    files.len()
+  )?;
+  out.flush()?;
+  Ok(())
 }
 
 pub struct OutlineEmitter<W> {
@@ -120,7 +215,6 @@ impl<W: Write> OutlineEmitter<W> {
   }
 }
 
-#[cfg(test)]
 fn print_text_to(
   mut out: &mut impl Write,
   files: &[OutlineFile],
@@ -489,6 +583,7 @@ const SYMBOL_TYPE_ORDER: &[SymbolType] = &[
   SymbolType::TypeParameter,
 ];
 
+#[derive(Clone)]
 struct OutlineTextStyle {
   use_color: bool,
   emphasize_imports: bool,

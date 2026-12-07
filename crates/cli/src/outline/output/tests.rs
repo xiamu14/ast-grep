@@ -495,3 +495,81 @@ fn suppresses_redundant_item_mode_styles() {
     "pub fn \u{1b}[32mapi\u{1b}[0m()"
   );
 }
+
+#[test]
+fn print_direct_file_renders_numbered_source_lines() {
+  let mut output = vec![];
+  print_direct_file(
+    &mut output,
+    Path::new("src/small.ts"),
+    "export const a = 1;\nexport const b = 2;\n",
+    &style(OutlineView::Digest),
+  )
+  .expect("direct file should render");
+  let output = String::from_utf8(output).expect("output should be utf8");
+
+  assert_eq!(
+    output,
+    "src/small.ts\n1: export const a = 1;\n2: export const b = 2;\n"
+  );
+}
+
+#[test]
+fn emit_text_with_budget_steps_down_view_before_truncating() {
+  let file = outline_file();
+  // Expanded = 4 lines (path + class + 2 methods)
+  // Digest = 3 lines (path + class + grouped method line)
+  // Signatures = 2 lines (path + class)
+  let mut output = vec![];
+  emit_text_with_budget(&mut output, &[file], &style(OutlineView::Expanded), 2)
+    .expect("budget emitter should render");
+  let output = String::from_utf8(output).expect("output should be utf8");
+
+  assert_eq!(output, "src/parser.ts\n40: export class Parser\n");
+}
+
+#[test]
+fn emit_text_with_budget_truncates_with_summary_when_names_still_exceeds() {
+  let files = vec![
+    OutlineFile {
+      path: "src/a.ts".to_string(),
+      language: "TypeScript".to_string(),
+      items: vec![
+        item(SymbolType::Class, "Alpha", "class Alpha", 0),
+        item(SymbolType::Function, "runA", "function runA()", 5),
+      ],
+    },
+    OutlineFile {
+      path: "src/b.ts".to_string(),
+      language: "TypeScript".to_string(),
+      items: vec![
+        item(SymbolType::Class, "Beta", "class Beta", 0),
+        item(SymbolType::Function, "runB", "function runB()", 5),
+      ],
+    },
+  ];
+  // Names view across 2 files is 7 lines; cap at 3 lines => 2 kept + 1 summary line
+  let mut output = vec![];
+  emit_text_with_budget(&mut output, &files, &style(OutlineView::Digest), 3)
+    .expect("budget emitter should truncate");
+  let output = String::from_utf8(output).expect("output should be utf8");
+  let lines: Vec<&str> = output.lines().collect();
+
+  assert_eq!(lines.len(), 3);
+  assert_eq!(lines[0], "src/a.ts");
+  assert!(lines[2].starts_with("... truncated ("));
+  assert!(lines[2].contains("across 2 files"));
+}
+
+#[test]
+fn emit_text_with_budget_zero_emits_nothing() {
+  let mut output = vec![];
+  emit_text_with_budget(
+    &mut output,
+    &[outline_file()],
+    &style(OutlineView::Digest),
+    0,
+  )
+  .expect("zero budget should succeed");
+  assert!(output.is_empty());
+}

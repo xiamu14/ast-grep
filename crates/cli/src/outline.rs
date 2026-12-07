@@ -1,5 +1,5 @@
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ mod options;
 mod output;
 
 use extract::{OutlineExtractors, extract_stdin, load_outline_rules, stream_paths};
-use output::{OutlineEmitter, OutlineStyle};
+use output::{OutlineEmitter, OutlineStyle, emit_text_with_budget, print_direct_file};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum OutlineItems {
@@ -126,14 +126,52 @@ pub struct OutlineArg {
   #[clap(long)]
   no_default_outline_rules: bool,
 
+  /// Print numbered source lines directly for a single file at or below this line count.
+  ///
+  /// Avoids running a separate file-read step on small files in text mode.
+  /// Ignored for directory input, `--stdin`, or `--json`.
+  #[clap(long, value_name = "LINES")]
+  direct_below: Option<usize>,
+
+  /// Cap text output to at most this many lines.
+  ///
+  /// When output exceeds the budget, ast-grep automatically steps down to a more compact
+  /// view (`expanded` -> `digest` -> `signatures` -> `names`) and truncates with a summary
+  /// line if still over budget. Ignored when `--json` is set.
+  #[clap(long, value_name = "LINES")]
+  max_lines: Option<usize>,
+
   /// Input related options.
   #[clap(flatten)]
   input: InputArgs,
 }
 
+fn try_emit_direct_file(path: &Path, threshold: usize, style: &OutlineStyle) -> Result<bool> {
+  let Ok(source) = std::fs::read_to_string(path) else {
+    return Ok(false);
+  };
+  let line_count = source.lines().count();
+  if line_count > threshold {
+    return Ok(false);
+  }
+  let stdout = io::stdout();
+  let mut out = io::BufWriter::new(stdout.lock());
+  print_direct_file(&mut out, path, &source, style)?;
+  Ok(true)
+}
+
 pub fn run_outline(mut arg: OutlineArg, project: Result<ProjectConfig>) -> Result<ExitCode> {
   if let Ok(config) = &project {
     arg.input.apply_config(config);
+  }
+  let style = OutlineStyle::from_arg(&arg);
+  if let Some(threshold) = arg.direct_below {
+    if arg.json.is_none() && !arg.input.stdin && arg.input.paths.len() == 1 {
+      let path = &arg.input.paths[0];
+      if path.is_file() && try_emit_direct_file(path, threshold, &style)? {
+        return Ok(ExitCode::SUCCESS);
+      }
+    }
   }
   let config_outline_rules = project
     .as_ref()
@@ -144,9 +182,23 @@ pub fn run_outline(mut arg: OutlineArg, project: Result<ProjectConfig>) -> Resul
     config_outline_rules,
     &arg.outline_rules,
   )?;
-  let style = OutlineStyle::from_arg(&arg);
   let extractors = Arc::new(OutlineExtractors::try_from_arg(rules, &arg)?);
   let stdout = io::stdout();
+  if let Some(budget) = arg.max_lines {
+    if arg.json.is_none() {
+      let mut files = vec![];
+      if arg.input.stdin {
+        files.push(extract_stdin(&arg, &extractors)?);
+      } else {
+        stream_paths(&arg, extractors, |file| {
+          files.push(file);
+          Ok(())
+        })?;
+      }
+      emit_text_with_budget(io::BufWriter::new(stdout.lock()), &files, &style, budget)?;
+      return Ok(ExitCode::SUCCESS);
+    }
+  }
   let mut emitter = OutlineEmitter::new(io::BufWriter::new(stdout.lock()), arg.json, style);
   if arg.input.stdin {
     emitter.emit(extract_stdin(&arg, &extractors)?)?;
